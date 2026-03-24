@@ -1,0 +1,159 @@
+name: Apply Baseline to UTCM Monitor
+
+on:
+  push:
+    branches:
+      - main
+    paths:
+      - 'baselines/**/*.json'
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: 'Dry run — show what would be applied without patching the monitor'
+        required: false
+        default: false
+        type: boolean
+
+permissions:
+  contents: write
+  pull-requests: read
+
+jobs:
+  apply:
+    name: ${{ inputs.dry_run == true && 'DRY RUN — Preview Baseline (No PATCH)' || 'Archive Drifts and Apply Updated Baseline' }}
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          token: ${{ secrets.GITHUB_TOKEN }}
+          fetch-depth: 0
+
+      - name: Get access token
+        id: token
+        env:
+          AZURE_TENANT_ID: ${{ secrets.AZURE_TENANT_ID }}
+          AZURE_CLIENT_ID: ${{ secrets.AZURE_CLIENT_ID }}
+          AZURE_CLIENT_SECRET: ${{ secrets.AZURE_CLIENT_SECRET }}
+        run: |
+          TOKEN=$(curl -s -X POST \
+            "https://login.microsoftonline.com/${AZURE_TENANT_ID}/oauth2/v2.0/token" \
+            -d "grant_type=client_credentials" \
+            -d "client_id=${AZURE_CLIENT_ID}" \
+            -d "client_secret=${AZURE_CLIENT_SECRET}" \
+            -d "scope=https://graph.microsoft.com/.default" \
+            | jq -r '.access_token')
+          echo "token=$TOKEN" >> $GITHUB_OUTPUT
+
+      - name: Read monitor ID from registry
+        id: registry
+        run: |
+          MONITOR_ID=$(jq -r '.monitorId' monitors/prod/monitor-registry.json)
+          echo "monitor_id=$MONITOR_ID" >> $GITHUB_OUTPUT
+
+      - name: Archive active drifts before baseline update
+        if: ${{ inputs.dry_run != true }}
+        run: |
+          MONITOR_ID="${{ steps.registry.outputs.monitor_id }}"
+          TOKEN="${{ steps.token.outputs.token }}"
+          TIMESTAMP=$(date -u +"%Y-%m-%dT%H-%M-%SZ")
+
+          DRIFTS=$(curl -s -H "Authorization: Bearer $TOKEN" \
+            "https://graph.microsoft.com/beta/admin/configurationManagement/configurationDrifts?\$filter=monitorId eq '${MONITOR_ID}'")
+
+          ARCHIVE_FILE="docs/audit/drift-archive-${TIMESTAMP}.json"
+          echo "$DRIFTS" > "$ARCHIVE_FILE"
+          echo "Archived drifts to $ARCHIVE_FILE"
+
+      - name: Archive monitoring results before baseline update
+        if: ${{ inputs.dry_run != true }}
+        run: |
+          MONITOR_ID="${{ steps.registry.outputs.monitor_id }}"
+          TOKEN="${{ steps.token.outputs.token }}"
+          TIMESTAMP=$(date -u +"%Y-%m-%dT%H-%M-%SZ")
+
+          RESULTS=$(curl -s -H "Authorization: Bearer $TOKEN" \
+            "https://graph.microsoft.com/beta/admin/configurationManagement/configurationMonitoringResults?\$filter=monitorId eq '${MONITOR_ID}'")
+
+          ARCHIVE_FILE="docs/audit/monitoring-results-archive-${TIMESTAMP}.json"
+          echo "$RESULTS" > "$ARCHIVE_FILE"
+          echo "Archived monitoring results to $ARCHIVE_FILE"
+
+      - name: Commit archive files
+        if: ${{ inputs.dry_run != true }}
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+          git add docs/audit/
+          git diff --staged --quiet || git commit -m "chore: archive drifts and monitoring results before baseline update [skip ci]"
+          git push
+
+      - name: Assemble baseline payload
+        id: payload
+        run: |
+          RESOURCES=$(jq -s '[.[] | {displayName: .displayName, resourceType: .resourceType, properties: .properties}]' \
+            baselines/prod/endpoint-security/*.json)
+
+          PAYLOAD=$(jq -n \
+            --argjson resources "$RESOURCES" \
+            '{
+              displayName: "UTCM-PROD-EndpointSecurity",
+              mode: "monitorOnly",
+              status: "active",
+              baseline: {
+                displayName: "UTCM-PROD-EndpointSecurity Baseline",
+                resources: $resources
+              }
+            }')
+
+          echo "$PAYLOAD" > /tmp/baseline_payload.json
+          echo "Assembled $(echo "$RESOURCES" | jq length) resources into baseline payload"
+
+      - name: "[DRY RUN] Show what would be applied — no PATCH issued"
+        if: ${{ inputs.dry_run == true }}
+        run: |
+          echo "## 🔍 DRY RUN — Baseline payload that would be applied" >> $GITHUB_STEP_SUMMARY
+          echo "" >> $GITHUB_STEP_SUMMARY
+          echo "> ⚠️ **No PATCH was issued. The UTCM monitor was NOT modified.**" >> $GITHUB_STEP_SUMMARY
+          echo "" >> $GITHUB_STEP_SUMMARY
+          echo '```json' >> $GITHUB_STEP_SUMMARY
+          jq . /tmp/baseline_payload.json >> $GITHUB_STEP_SUMMARY
+          echo '```' >> $GITHUB_STEP_SUMMARY
+          echo "DRY RUN complete — no changes applied."
+
+      - name: Apply baseline to UTCM production monitor
+        if: ${{ inputs.dry_run != true }}
+        run: |
+          MONITOR_ID="${{ steps.registry.outputs.monitor_id }}"
+          TOKEN="${{ steps.token.outputs.token }}"
+
+          HTTP_CODE=$(curl -s -o /tmp/apply_response.json -w "%{http_code}" \
+            -X PATCH \
+            -H "Authorization: Bearer $TOKEN" \
+            -H "Content-Type: application/json" \
+            -d @/tmp/baseline_payload.json \
+            "https://graph.microsoft.com/beta/admin/configurationManagement/configurationMonitors/${MONITOR_ID}")
+
+          cat /tmp/apply_response.json
+          if [ "$HTTP_CODE" -ge 200 ] && [ "$HTTP_CODE" -lt 300 ]; then
+            echo "Baseline applied successfully (HTTP $HTTP_CODE)"
+          else
+            echo "Failed to apply baseline (HTTP $HTTP_CODE)"
+            exit 1
+          fi
+
+      - name: Trigger audit log workflow
+        if: ${{ inputs.dry_run != true }}
+        uses: actions/github-script@v7
+        with:
+          script: |
+            await github.rest.actions.createWorkflowDispatch({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              workflow_id: 'audit-log.yml',
+              ref: 'main',
+              inputs: {
+                triggered_by: 'apply-baseline'
+              }
+            });

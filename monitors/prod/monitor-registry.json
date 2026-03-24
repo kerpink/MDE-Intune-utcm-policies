@@ -1,0 +1,18 @@
+{
+  "monitorId": "[REPLACE — run scripts/create-monitor.ps1 to populate]",
+  "baselineId": "[REPLACE — populated by UTCM after monitor creation]",
+  "monitorName": "UTCM-PROD-EndpointSecurity",
+  "environment": "prod",
+  "mode": "monitorOnly",
+  "status": "active",
+  "monitorRunFrequencyInHours": 6,
+  "baselineFiles": [
+    "baselines/prod/endpoint-security/antivirus-windows10.json",
+    "baselines/prod/endpoint-security/asr-rules-configmgr.json",
+    "baselines/prod/endpoint-security/asr-rules-catalog.json",
+    "baselines/prod/endpoint-security/defender-onboarding-win10.json",
+    "baselines/prod/endpoint-security/endpoint-protection-win10.json",
+    "baselines/prod/endpoint-security/edr-win10.json"
+  ],
+  "notes": "Single production M365 tenant. Populate monitorId and baselineId after running scripts/create-monitor.ps1."
+}

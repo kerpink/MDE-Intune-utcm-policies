@@ -1,0 +1,196 @@
+name: Monitor Health Report
+
+on:
+  schedule:
+    # Every Monday at 8 AM UTC
+    - cron: '0 8 * * 1'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  health-report:
+    name: Generate Weekly Monitor Health Report
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          token: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Get access token
+        id: token
+        env:
+          AZURE_TENANT_ID: ${{ secrets.AZURE_TENANT_ID }}
+          AZURE_CLIENT_ID: ${{ secrets.AZURE_CLIENT_ID }}
+          AZURE_CLIENT_SECRET: ${{ secrets.AZURE_CLIENT_SECRET }}
+        run: |
+          TOKEN=$(curl -s -X POST \
+            "https://login.microsoftonline.com/${AZURE_TENANT_ID}/oauth2/v2.0/token" \
+            -d "grant_type=client_credentials" \
+            -d "client_id=${AZURE_CLIENT_ID}" \
+            -d "client_secret=${AZURE_CLIENT_SECRET}" \
+            -d "scope=https://graph.microsoft.com/.default" \
+            | jq -r '.access_token')
+          echo "token=$TOKEN" >> $GITHUB_OUTPUT
+
+      - name: Collect monitor health data
+        id: health
+        run: |
+          TOKEN="${{ steps.token.outputs.token }}"
+
+          MONITORS=$(curl -s -H "Authorization: Bearer $TOKEN" \
+            "https://graph.microsoft.com/beta/admin/configurationManagement/configurationMonitors")
+
+          DRIFTS=$(curl -s -H "Authorization: Bearer $TOKEN" \
+            "https://graph.microsoft.com/beta/admin/configurationManagement/configurationDrifts?\$filter=status eq 'active'")
+
+          RESULTS=$(curl -s -H "Authorization: Bearer $TOKEN" \
+            "https://graph.microsoft.com/beta/admin/configurationManagement/configurationMonitoringResults?\$orderby=runInitiationDateTime desc&\$top=12")
+
+          echo "$MONITORS" > /tmp/monitors.json
+          echo "$DRIFTS" > /tmp/drifts.json
+          echo "$RESULTS" > /tmp/results.json
+
+          TOTAL_ACTIVE_DRIFTS=$(echo "$DRIFTS" | jq '.value | length')
+          echo "total_active_drifts=$TOTAL_ACTIVE_DRIFTS" >> $GITHUB_OUTPUT
+
+      - name: Check SP credential expiry
+        id: sp_check
+        env:
+          AZURE_TENANT_ID: ${{ secrets.AZURE_TENANT_ID }}
+          AZURE_CLIENT_ID: ${{ secrets.AZURE_CLIENT_ID }}
+          AZURE_CLIENT_SECRET: ${{ secrets.AZURE_CLIENT_SECRET }}
+        run: |
+          TOKEN="${{ steps.token.outputs.token }}"
+
+          APP_INFO=$(curl -s -H "Authorization: Bearer $TOKEN" \
+            "https://graph.microsoft.com/v1.0/applications?\$filter=appId eq '$AZURE_CLIENT_ID'&\$select=passwordCredentials")
+
+          EXPIRY=$(echo "$APP_INFO" | jq -r '.value[0].passwordCredentials[0].endDateTime // "unknown"')
+          echo "sp_expiry=$EXPIRY" >> $GITHUB_OUTPUT
+
+          if [ "$EXPIRY" != "unknown" ]; then
+            DAYS_LEFT=$(( ( $(date -d "$EXPIRY" +%s) - $(date +%s) ) / 86400 ))
+            echo "sp_days_left=$DAYS_LEFT" >> $GITHUB_OUTPUT
+          else
+            echo "sp_days_left=999" >> $GITHUB_OUTPUT
+          fi
+
+      - name: Generate health report Markdown
+        run: |
+          DATE=$(date -u +"%Y-%m-%d")
+          WEEK=$(date -u +"%Y-W%V")
+          TIMESTAMP=$(date -u +"%Y-%m-%dT%H:%M:%SZ")
+          SP_EXPIRY="${{ steps.sp_check.outputs.sp_expiry }}"
+          SP_DAYS="${{ steps.sp_check.outputs.sp_days_left }}"
+          TOTAL_DRIFTS="${{ steps.health.outputs.total_active_drifts }}"
+
+          SP_WARNING=""
+          if [ "$SP_DAYS" -lt 14 ]; then
+            SP_WARNING="⚠️ **ACTION REQUIRED: Pipeline SP client secret expires in ${SP_DAYS} days (${SP_EXPIRY}). Rotate immediately.**"
+          fi
+
+          REPORT_FILE="docs/reports/monitor-health-${WEEK}.md"
+          mkdir -p docs/reports
+
+          cat > "$REPORT_FILE" << EOF
+# Monitor Health Report — Week ${WEEK}
+
+> Generated: ${TIMESTAMP}
+
+${SP_WARNING}
+
+## Summary
+
+| Metric | Value |
+|---|---|
+| **Report Date** | ${DATE} |
+| **Active Drifts** | ${TOTAL_DRIFTS} |
+| **Pipeline SP Expiry** | ${SP_EXPIRY} (${SP_DAYS} days remaining) |
+
+## Monitor Status
+
+EOF
+
+          jq -r '.value[] | "| `\(.displayName)` | `\(.status)` | `\(.mode)` | \(.lastModifiedDateTime) |"' \
+            /tmp/monitors.json >> "$REPORT_FILE"
+
+          cat >> "$REPORT_FILE" << 'EOF'
+
+> Columns: Monitor Name | Status | Mode | Last Modified
+
+## Recent Monitoring Results (Last 12 Runs)
+
+| Monitor ID | Run Status | Drifts Found | Started | Completed |
+|---|---|---|---|---|
+EOF
+
+          jq -r '.value[] | "| `\(.monitorId)` | `\(.runStatus)` | \(.driftsCount) | \(.runInitiationDateTime) | \(.runCompletionDateTime) |"' \
+            /tmp/results.json >> "$REPORT_FILE"
+
+          cat >> "$REPORT_FILE" << EOF
+
+## Active Drift Summary
+
+Total active drifts: **${TOTAL_DRIFTS}**
+
+EOF
+
+          if [ "$TOTAL_DRIFTS" -gt 0 ]; then
+            echo "| Drift ID | Environment Monitor | Resource Type | First Detected |" >> "$REPORT_FILE"
+            echo "|---|---|---|---|" >> "$REPORT_FILE"
+            jq -r '.value[] | "| `\(.id)` | `\(.monitorId)` | `\(.resourceType)` | \(.firstReportedDateTime) |"' \
+              /tmp/drifts.json >> "$REPORT_FILE"
+          else
+            echo "_No active drifts detected._" >> "$REPORT_FILE"
+          fi
+
+          echo "Generated $REPORT_FILE"
+
+      - name: Commit report
+        run: |
+          WEEK=$(date -u +"%Y-W%V")
+          git config user.name "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+          git add docs/reports/
+          git diff --staged --quiet || git commit -m "report: monitor health ${WEEK} [skip ci]"
+          git push
+
+      - name: Send Teams notification
+        env:
+          TEAMS_WEBHOOK_URL: ${{ secrets.TEAMS_WEBHOOK_URL }}
+        run: |
+          WEEK=$(date -u +"%Y-W%V")
+          TOTAL_DRIFTS="${{ steps.health.outputs.total_active_drifts }}"
+          SP_DAYS="${{ steps.sp_check.outputs.sp_days_left }}"
+          SP_EXPIRY="${{ steps.sp_check.outputs.sp_expiry }}"
+          REPORT_URL="https://github.com/${{ github.repository }}/blob/main/docs/reports/monitor-health-${WEEK}.md"
+          ISSUES_URL="https://github.com/${{ github.repository }}/issues?q=label%3Adrift-incident+is%3Aopen"
+
+          COLOR="00CC00"
+          TITLE="✅ Weekly Monitor Health Report — ${WEEK}"
+          if [ "$TOTAL_DRIFTS" -gt 0 ] || [ "$SP_DAYS" -lt 14 ]; then
+            COLOR="FF8800"
+            TITLE="⚠️ Weekly Monitor Health Report — ${WEEK} (Attention Required)"
+          fi
+
+          curl -s -X POST "$TEAMS_WEBHOOK_URL" \
+            -H "Content-Type: application/json" \
+            -d "{
+              \"@type\": \"MessageCard\",
+              \"@context\": \"https://schema.org/extensions\",
+              \"themeColor\": \"${COLOR}\",
+              \"summary\": \"UTCM Monitor Health Report ${WEEK}\",
+              \"sections\": [{
+                \"activityTitle\": \"${TITLE}\",
+                \"facts\": [
+                  { \"name\": \"Active Drifts\", \"value\": \"${TOTAL_DRIFTS}\" },
+                  { \"name\": \"Pipeline SP Expiry\", \"value\": \"${SP_EXPIRY} (${SP_DAYS} days)\" },
+                  { \"name\": \"Full Report\", \"value\": \"[View report](${REPORT_URL})\" },
+                  { \"name\": \"Open Drift Issues\", \"value\": \"[View issues](${ISSUES_URL})\" }
+                ]
+              }]
+            }"

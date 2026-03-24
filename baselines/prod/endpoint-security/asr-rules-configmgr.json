@@ -1,0 +1,31 @@
+{
+  "displayName": "ASR Rules Policy Windows 10 — ConfigMgr",
+  "resourceType": "attackSurfaceReductionRulesPolicyWindows10ConfigManager",
+  "description": "Baseline for Attack Surface Reduction rules policy managed via Configuration Manager co-management. Enforces core ASR rules in block mode.",
+  "policyCategory": "Attack Surface Reduction",
+  "properties": {
+    "blockAbuseOfExploitedVulnerableSignedDrivers": "block",
+    "blockAdobeReaderFromCreatingChildProcesses": "block",
+    "blockAllOfficeApplicationsFromCreatingChildProcesses": "block",
+    "blockCredentialStealingFromWindowsLocalSecurityAuthoritySubsystem": "block",
+    "blockExecutableContentFromEmailClientAndWebmail": "block",
+    "blockExecutableFilesFromRunningUnlessTheyMeetPrevalenceAgeTrustedListCriterion": "block",
+    "blockExecutionOfPotentiallyObfuscatedScripts": "block",
+    "blockJavaScriptOrVBScriptFromLaunchingDownloadedExecutableContent": "block",
+    "blockOfficeApplicationsFromCreatingExecutableContent": "block",
+    "blockOfficeApplicationsFromInjectingCodeIntoOtherProcesses": "block",
+    "blockOfficeCommunicationAppFromCreatingChildProcesses": "block",
+    "blockPersistenceThroughWMIEventSubscription": "block",
+    "blockProcessCreationsOriginatingFromPSExecAndWMICommands": "audit",
+    "blockUntrustedUnsignedProcessesThatRunFromUSB": "block",
+    "blockWebShellCreationForServers": "block",
+    "blockWin32APICallsFromOfficeMacros": "block",
+    "useAdvancedProtectionAgainstRansomware": "block"
+  },
+  "metadata": {
+    "owner": "[REPLACE-ORG]/endpoint-security-team",
+    "lastReviewedDate": "2026-03-24",
+    "reviewFrequencyDays": 90,
+    "relatedDocuments": []
+  }
+}

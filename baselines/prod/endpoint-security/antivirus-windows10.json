@@ -1,0 +1,36 @@
+{
+  "displayName": "Antivirus Policy Windows 10 — Setting Catalog",
+  "resourceType": "antivirusPolicyWindows10SettingCatalog",
+  "description": "Baseline for Windows 10 Antivirus policy using the Setting Catalog. Enforces real-time protection, cloud-delivered protection, and sample submission settings.",
+  "policyCategory": "Antivirus",
+  "properties": {
+    "allowArchiveScanning": 1,
+    "allowBehaviorMonitoring": 1,
+    "allowCloudProtection": 1,
+    "allowEmailScanning": 1,
+    "allowFullScanOnMappedNetworkDrives": 0,
+    "allowFullScanRemovableDriveScanning": 1,
+    "allowIntrusionPreventionSystem": 1,
+    "allowIOAVProtection": 1,
+    "allowOnAccessProtection": 1,
+    "allowRealtimeMonitoring": 1,
+    "allowScanningNetworkFiles": 0,
+    "allowScriptScanning": 1,
+    "checkForSignaturesBeforeRunningScan": 1,
+    "cloudBlockLevel": 2,
+    "cloudExtendedTimeout": 50,
+    "disableLocalAdminMerge": 1,
+    "enableLowCPUPriority": 0,
+    "enableNetworkProtection": 1,
+    "puaProtection": 1,
+    "realTimeScanDirection": 0,
+    "signatureUpdateInterval": 4,
+    "submitSamplesConsent": 1
+  },
+  "metadata": {
+    "owner": "[REPLACE-ORG]/endpoint-security-team",
+    "lastReviewedDate": "2026-03-24",
+    "reviewFrequencyDays": 90,
+    "relatedDocuments": []
+  }
+}

@@ -1,0 +1,254 @@
+name: Validate Baseline
+
+on:
+  pull_request:
+    paths:
+      - 'baselines/**/*.json'
+      - 'schemas/baseline-schema.json'
+
+permissions:
+  contents: read
+  pull-requests: write
+
+jobs:
+  validate:
+    name: Validate Baseline JSON
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install ajv-cli (JSON Schema validator)
+        run: npm install -g ajv-cli ajv-formats
+
+      - name: Get changed baseline files
+        id: changed
+        uses: tj-actions/changed-files@v44
+        with:
+          files: 'baselines/**/*.json'
+
+      - name: Validate changed files against schema
+        id: schema_validation
+        run: |
+          FAILED=0
+          RESULTS=""
+
+          for FILE in ${{ steps.changed.outputs.all_changed_files }}; do
+            echo "Validating $FILE ..."
+            if ajv validate \
+              --spec=draft7 \
+              -s schemas/baseline-schema.json \
+              -d "$FILE" \
+              --all-errors 2>&1; then
+              RESULTS="${RESULTS}\n✅ \`${FILE}\` — schema valid"
+            else
+              RESULTS="${RESULTS}\n❌ \`${FILE}\` — schema validation FAILED"
+              FAILED=1
+            fi
+          done
+
+          echo "failed=$FAILED" >> $GITHUB_OUTPUT
+          echo "results<<EOF" >> $GITHUB_OUTPUT
+          echo -e "$RESULTS" >> $GITHUB_OUTPUT
+          echo "EOF" >> $GITHUB_OUTPUT
+
+      - name: Check approved resourceType whitelist
+        id: whitelist_check
+        run: |
+          APPROVED_TYPES=(
+            "antivirusPolicyWindows10SettingCatalog"
+            "attackSurfaceReductionRulesPolicyWindows10ConfigManager"
+            "settingCatalogAsrRulesPolicyWindows10"
+            "deviceConfigurationDefenderForEndpointOnboardingPolicyWindows10"
+            "deviceConfigurationEndpointProtectionPolicyWindows10"
+            "endpointDetectionAndResponsePolicyWindows10"
+          )
+
+          FAILED=0
+          RESULTS=""
+
+          for FILE in ${{ steps.changed.outputs.all_changed_files }}; do
+            RESOURCE_TYPE=$(jq -r '.resourceType' "$FILE")
+            APPROVED=0
+            for TYPE in "${APPROVED_TYPES[@]}"; do
+              if [ "$RESOURCE_TYPE" == "$TYPE" ]; then
+                APPROVED=1
+                break
+              fi
+            done
+            if [ "$APPROVED" -eq 1 ]; then
+              RESULTS="${RESULTS}\n✅ \`${FILE}\` — resourceType \`${RESOURCE_TYPE}\` approved"
+            else
+              RESULTS="${RESULTS}\n❌ \`${FILE}\` — resourceType \`${RESOURCE_TYPE}\` NOT in approved whitelist"
+              FAILED=1
+            fi
+          done
+
+          echo "failed=$FAILED" >> $GITHUB_OUTPUT
+          echo "results<<EOF" >> $GITHUB_OUTPUT
+          echo -e "$RESULTS" >> $GITHUB_OUTPUT
+          echo "EOF" >> $GITHUB_OUTPUT
+
+      - name: Verify production monitor is active
+        id: monitor_check
+        env:
+          AZURE_TENANT_ID: ${{ secrets.AZURE_TENANT_ID }}
+          AZURE_CLIENT_ID: ${{ secrets.AZURE_CLIENT_ID }}
+          AZURE_CLIENT_SECRET: ${{ secrets.AZURE_CLIENT_SECRET }}
+        run: |
+          MONITOR_ID=$(jq -r '.monitorId' monitors/prod/monitor-registry.json)
+
+          if echo "$MONITOR_ID" | grep -q "REPLACE"; then
+            echo "results=⚠️ Monitor ID not yet set in \`monitors/prod/monitor-registry.json\` — skipping" >> $GITHUB_OUTPUT
+            echo "monitor_id=" >> $GITHUB_OUTPUT
+            echo "token=" >> $GITHUB_OUTPUT
+            exit 0
+          fi
+
+          TOKEN=$(curl -s -X POST \
+            "https://login.microsoftonline.com/${AZURE_TENANT_ID}/oauth2/v2.0/token" \
+            -d "grant_type=client_credentials" \
+            -d "client_id=${AZURE_CLIENT_ID}" \
+            -d "client_secret=${AZURE_CLIENT_SECRET}" \
+            -d "scope=https://graph.microsoft.com/.default" \
+            | jq -r '.access_token')
+
+          STATUS=$(curl -s -H "Authorization: Bearer $TOKEN" \
+            "https://graph.microsoft.com/beta/admin/configurationManagement/configurationMonitors/${MONITOR_ID}" \
+            | jq -r '.status')
+
+          if [ "$STATUS" == "active" ]; then
+            echo "results=✅ Monitor \`${MONITOR_ID}\` status: \`active\`" >> $GITHUB_OUTPUT
+          else
+            echo "results=❌ Monitor \`${MONITOR_ID}\` status: \`${STATUS}\` — must be \`active\`" >> $GITHUB_OUTPUT
+          fi
+          echo "token=$TOKEN" >> $GITHUB_OUTPUT
+          echo "monitor_id=$MONITOR_ID" >> $GITHUB_OUTPUT
+
+      - name: Preview baseline diff against live monitor
+        id: diff_preview
+        run: |
+          MONITOR_ID="${{ steps.monitor_check.outputs.monitor_id }}"
+          TOKEN="${{ steps.monitor_check.outputs.token }}"
+
+          if [ -z "$MONITOR_ID" ]; then
+            echo "diff=⚠️ Cannot generate diff — monitor ID not set." >> $GITHUB_OUTPUT
+            exit 0
+          fi
+
+          MONITOR=$(curl -s -H "Authorization: Bearer $TOKEN" \
+            "https://graph.microsoft.com/beta/admin/configurationManagement/configurationMonitors/${MONITOR_ID}?expand=baseline")
+
+          echo "$MONITOR" > /tmp/current_monitor.json
+
+          python3 << 'PYEOF'
+          import json, os, glob
+
+          with open('/tmp/current_monitor.json') as f:
+            monitor = json.load(f)
+
+          current_resources = {}
+          for r in monitor.get('baseline', {}).get('resources', []):
+            current_resources[r['resourceType']] = r.get('properties', {})
+
+          proposed_map = {}
+          for fpath in glob.glob('baselines/prod/endpoint-security/*.json'):
+            with open(fpath) as f:
+              content = json.load(f)
+            proposed_map[content['resourceType']] = content.get('properties', {})
+
+          changed_files = os.environ.get('CHANGED_FILES', '').split()
+          changed_types = set()
+          for fpath in changed_files:
+            try:
+              with open(fpath) as f:
+                content = json.load(f)
+              changed_types.add(content['resourceType'])
+            except:
+              pass
+
+          diff_lines = []
+
+          for rtype in sorted(proposed_map.keys()):
+            if rtype not in changed_types:
+              continue
+            cur = current_resources.get(rtype, {})
+            pro = proposed_map[rtype]
+            all_keys = sorted(set(list(cur.keys()) + list(pro.keys())))
+
+            added   = [k for k in all_keys if k not in cur and k in pro]
+            removed = [k for k in all_keys if k in cur and k not in pro]
+            changed = [k for k in all_keys if k in cur and k in pro and str(cur[k]) != str(pro[k])]
+
+            if not (added or removed or changed):
+              diff_lines.append(f'**`{rtype}`** — ✅ no property changes')
+              continue
+
+            diff_lines.append(f'**`{rtype}`**')
+            if added:
+              diff_lines.append('| ➕ Added | Proposed Value |')
+              diff_lines.append('|---|---|')
+              for k in added:
+                diff_lines.append(f'| `{k}` | `{json.dumps(pro[k])}` |')
+            if removed:
+              diff_lines.append('| ➖ Removed | Current Value |')
+              diff_lines.append('|---|---|')
+              for k in removed:
+                diff_lines.append(f'| `{k}` | `{json.dumps(cur[k])}` |')
+            if changed:
+              diff_lines.append('| ✏️ Changed | Current → Proposed |')
+              diff_lines.append('|---|---|')
+              for k in changed:
+                diff_lines.append(f'| `{k}` | `{json.dumps(cur[k])}` → `{json.dumps(pro[k])}` |')
+            diff_lines.append('')
+
+          result = '\n'.join(diff_lines) if diff_lines else '_No changed policy files detected._'
+
+          with open(os.environ['GITHUB_OUTPUT'], 'a') as f:
+            f.write('diff<<EOF\n')
+            f.write(result + '\n')
+            f.write('EOF\n')
+          PYEOF
+        env:
+          CHANGED_FILES: ${{ steps.changed.outputs.all_changed_files }}
+
+      - name: Post PR comment with validation summary and diff
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const schemaFailed = '${{ steps.schema_validation.outputs.failed }}' === '1';
+            const whitelistFailed = '${{ steps.whitelist_check.outputs.failed }}' === '1';
+            const overallPassed = !schemaFailed && !whitelistFailed;
+
+            const body = [
+              '## Baseline Validation Report',
+              '',
+              overallPassed ? '### ✅ All checks passed' : '### ❌ One or more checks failed',
+              '',
+              '#### Schema Validation',
+              '${{ steps.schema_validation.outputs.results }}',
+              '',
+              '#### Resource Type Whitelist',
+              '${{ steps.whitelist_check.outputs.results }}',
+              '',
+              '#### Monitor Status',
+              '${{ steps.monitor_check.outputs.results }}',
+              '',
+              '---',
+              '',
+              '#### Baseline Diff Preview (Changed Files Only)',
+              '',
+              '${{ steps.diff_preview.outputs.diff }}',
+            ].join('\n');
+
+            github.rest.issues.createComment({
+              issue_number: context.issue.number,
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              body
+            });
+
+            if (!overallPassed) {
+              core.setFailed('Baseline validation failed. See PR comment for details.');
+            }

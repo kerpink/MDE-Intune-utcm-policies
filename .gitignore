@@ -1,0 +1,39 @@
+# Secrets — never commit these
+*.env
+.env.*
+secrets/
+*.pfx
+*.p12
+*.pem
+
+# PowerShell credential exports
+*.cred
+*.credential
+
+# Temporary files
+*.tmp
+*.temp
+temp/
+tmp/
+
+# OS-generated files
+.DS_Store
+Thumbs.db
+desktop.ini
+
+# Editor directories
+.vscode/settings.json
+.idea/
+*.suo
+*.user
+
+# GitHub Actions local runner artifacts
+.runner/
+_work/
+
+# Snapshot downloads before commit (large binary intermediaries)
+snapshots/**/*.zip
+snapshots/**/*.bin
+
+# PowerShell module cache
+PSGetModuleCache/

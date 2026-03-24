@@ -1,0 +1,77 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "$id": "https://github.com/[REPLACE-ORG]/intune-utcm-policies/schemas/baseline-schema.json",
+  "title": "UTCM Endpoint Security Baseline",
+  "description": "JSON Schema for validating UTCM configurationBaseline resource files used in intune-utcm-policies.",
+  "type": "object",
+  "required": ["displayName", "resourceType", "description", "properties"],
+  "additionalProperties": false,
+  "properties": {
+    "displayName": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 256,
+      "description": "Human-readable name for this baseline resource. Used as the UTCM baselineResource displayName."
+    },
+    "resourceType": {
+      "type": "string",
+      "description": "UTCM resource type identifier. Must be in the approved endpoint security policy whitelist.",
+      "enum": [
+        "antivirusPolicyWindows10SettingCatalog",
+        "attackSurfaceReductionRulesPolicyWindows10ConfigManager",
+        "settingCatalogAsrRulesPolicyWindows10",
+        "deviceConfigurationDefenderForEndpointOnboardingPolicyWindows10",
+        "deviceConfigurationEndpointProtectionPolicyWindows10",
+        "endpointDetectionAndResponsePolicyWindows10"
+      ]
+    },
+    "description": {
+      "type": "string",
+      "maxLength": 1024,
+      "description": "Human-readable description of the policy and its purpose."
+    },
+    "policyCategory": {
+      "type": "string",
+      "description": "High-level endpoint security category for documentation grouping.",
+      "enum": [
+        "Antivirus",
+        "Attack Surface Reduction",
+        "Defender for Endpoint",
+        "Endpoint Protection",
+        "Endpoint Detection and Response"
+      ]
+    },
+    "properties": {
+      "type": "object",
+      "description": "Key-value map of policy settings to monitor. Keys are setting names; values are the desired (baseline) values. Set by the engineer after initial snapshot capture.",
+      "minProperties": 1,
+      "additionalProperties": true
+    },
+    "metadata": {
+      "type": "object",
+      "description": "Optional metadata for documentation and audit purposes.",
+      "additionalProperties": false,
+      "properties": {
+        "owner": {
+          "type": "string",
+          "description": "GitHub team or username responsible for this policy."
+        },
+        "lastReviewedDate": {
+          "type": "string",
+          "pattern": "^\\d{4}-\\d{2}-\\d{2}$",
+          "description": "Date this policy baseline was last formally reviewed (YYYY-MM-DD)."
+        },
+        "reviewFrequencyDays": {
+          "type": "integer",
+          "minimum": 1,
+          "description": "How often this baseline should be formally reviewed (in days)."
+        },
+        "relatedDocuments": {
+          "type": "array",
+          "items": {"type": "string"},
+          "description": "Links to related policy documents, CAB tickets, or compliance controls."
+        }
+      }
+    }
+  }
+}

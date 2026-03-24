@@ -1,0 +1,237 @@
+name: Dry Run — Preview Baseline Changes
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  dry-run:
+    name: Preview Changes Against Live UTCM Monitor (No PATCH Issued)
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Get access token
+        id: token
+        env:
+          AZURE_TENANT_ID: ${{ secrets.AZURE_TENANT_ID }}
+          AZURE_CLIENT_ID: ${{ secrets.AZURE_CLIENT_ID }}
+          AZURE_CLIENT_SECRET: ${{ secrets.AZURE_CLIENT_SECRET }}
+        run: |
+          TOKEN=$(curl -s -X POST \
+            "https://login.microsoftonline.com/${AZURE_TENANT_ID}/oauth2/v2.0/token" \
+            -d "grant_type=client_credentials" \
+            -d "client_id=${AZURE_CLIENT_ID}" \
+            -d "client_secret=${AZURE_CLIENT_SECRET}" \
+            -d "scope=https://graph.microsoft.com/.default" \
+            | jq -r '.access_token')
+          echo "token=$TOKEN" >> $GITHUB_OUTPUT
+
+      - name: Fetch current live baseline from UTCM
+        id: current
+        run: |
+          TOKEN="${{ steps.token.outputs.token }}"
+          MONITOR_ID=$(jq -r '.monitorId' monitors/prod/monitor-registry.json)
+
+          if echo "$MONITOR_ID" | grep -q "REPLACE"; then
+            echo "⚠️ Monitor ID not yet set. Run scripts/create-monitor.ps1 first." >> $GITHUB_STEP_SUMMARY
+            exit 0
+          fi
+
+          MONITOR=$(curl -s -H "Authorization: Bearer $TOKEN" \
+            "https://graph.microsoft.com/beta/admin/configurationManagement/configurationMonitors/${MONITOR_ID}?expand=baseline")
+
+          echo "$MONITOR" > /tmp/current_monitor.json
+          echo "monitor_id=$MONITOR_ID" >> $GITHUB_OUTPUT
+
+      - name: Assemble proposed baseline from repo files
+        id: proposed
+        run: |
+          jq -s '[.[] | {displayName: .displayName, resourceType: .resourceType, properties: .properties}]' \
+            baselines/prod/endpoint-security/*.json > /tmp/proposed_resources.json
+          echo "Assembled $(jq length /tmp/proposed_resources.json) proposed resources"
+
+      - name: Diff current vs. proposed and generate report
+        id: diff
+        run: |
+          python3 << 'PYEOF'
+          import json, os
+
+          with open('/tmp/current_monitor.json') as f:
+            monitor = json.load(f)
+
+          with open('/tmp/proposed_resources.json') as f:
+            proposed_resources = json.load(f)
+
+          # Build current resource map: resourceType -> properties
+          current_resources = {}
+          baseline = monitor.get('baseline', {})
+          for r in baseline.get('resources', []):
+            current_resources[r['resourceType']] = {
+              'displayName': r.get('displayName', ''),
+              'properties': r.get('properties', {})
+            }
+
+          # Build proposed resource map
+          proposed_map = {}
+          for r in proposed_resources:
+            proposed_map[r['resourceType']] = {
+              'displayName': r.get('displayName', ''),
+              'properties': r.get('properties', {})
+            }
+
+          all_types = sorted(set(list(current_resources.keys()) + list(proposed_map.keys())))
+
+          summary_lines = [
+            '# 🔍 Dry Run — Baseline Change Preview',
+            '',
+            '> ⚠️ **DRY RUN ONLY** — no changes have been applied to the UTCM monitor.',
+            '',
+            f'**Monitor:** `{monitor.get("displayName", "N/A")}`  ',
+            f'**Monitor ID:** `{monitor.get("id", "N/A")}`  ',
+            f'**Mode:** `{monitor.get("mode", "N/A")}`',
+            '',
+          ]
+
+          total_added = total_removed = total_changed = total_unchanged = 0
+          detail_lines = []
+
+          for rtype in all_types:
+            current = current_resources.get(rtype, {})
+            proposed = proposed_map.get(rtype, {})
+            cur_props = current.get('properties', {})
+            pro_props = proposed.get('properties', {})
+            display = proposed.get('displayName') or current.get('displayName') or rtype
+
+            all_keys = sorted(set(list(cur_props.keys()) + list(pro_props.keys())))
+            added = [k for k in all_keys if k not in cur_props and k in pro_props]
+            removed = [k for k in all_keys if k in cur_props and k not in pro_props]
+            changed = [k for k in all_keys if k in cur_props and k in pro_props and str(cur_props[k]) != str(pro_props[k])]
+            unchanged = [k for k in all_keys if k in cur_props and k in pro_props and str(cur_props[k]) == str(pro_props[k])]
+
+            total_added += len(added)
+            total_removed += len(removed)
+            total_changed += len(changed)
+            total_unchanged += len(unchanged)
+
+            status = '✅ No changes' if not (added or removed or changed) else '🔄 Has changes'
+            if rtype not in current_resources:
+              status = '🆕 New resource'
+            elif rtype not in proposed_map:
+              status = '🗑️ Removed resource'
+
+            detail_lines.append(f'### `{rtype}`')
+            detail_lines.append(f'**{display}** — {status}')
+            detail_lines.append('')
+
+            if added:
+              detail_lines.append('**➕ Added properties:**')
+              detail_lines.append('| Property | Proposed Value |')
+              detail_lines.append('|---|---|')
+              for k in added:
+                detail_lines.append(f'| `{k}` | `{json.dumps(pro_props[k])}` |')
+              detail_lines.append('')
+
+            if removed:
+              detail_lines.append('**➖ Removed properties:**')
+              detail_lines.append('| Property | Current Value |')
+              detail_lines.append('|---|---|')
+              for k in removed:
+                detail_lines.append(f'| `{k}` | `{json.dumps(cur_props[k])}` |')
+              detail_lines.append('')
+
+            if changed:
+              detail_lines.append('**✏️ Changed properties:**')
+              detail_lines.append('| Property | Current Value | Proposed Value |')
+              detail_lines.append('|---|---|---|')
+              for k in changed:
+                detail_lines.append(f'| `{k}` | `{json.dumps(cur_props[k])}` | `{json.dumps(pro_props[k])}` |')
+              detail_lines.append('')
+
+            if unchanged:
+              detail_lines.append(f'*{len(unchanged)} properties unchanged.*')
+              detail_lines.append('')
+
+          # Summary table
+          summary_lines += [
+            '## Change Summary',
+            '',
+            '| Metric | Count |',
+            '|---|---|',
+            f'| Resources compared | {len(all_types)} |',
+            f'| Properties added | {total_added} |',
+            f'| Properties removed | {total_removed} |',
+            f'| Properties changed | {total_changed} |',
+            f'| Properties unchanged | {total_unchanged} |',
+            '',
+          ]
+
+          if total_added == 0 and total_removed == 0 and total_changed == 0:
+            summary_lines.append('> ✅ **Repo baseline matches live UTCM monitor. No changes would be applied.**')
+          else:
+            summary_lines.append(f'> 🔄 **{total_added + total_removed + total_changed} property change(s) would be applied.**')
+
+          summary_lines += ['', '---', ''] + detail_lines
+
+          output = '\n'.join(summary_lines)
+
+          with open(os.environ['GITHUB_STEP_SUMMARY'], 'a') as f:
+            f.write(output)
+
+          # Write compact JSON summary for Teams notification
+          teams_summary = {
+            'added': total_added,
+            'removed': total_removed,
+            'changed': total_changed,
+            'unchanged': total_unchanged,
+            'resources': len(all_types)
+          }
+          with open('/tmp/diff_summary.json', 'w') as f:
+            json.dump(teams_summary, f)
+
+          print(f"Diff complete: +{total_added} -{total_removed} ~{total_changed} ={total_unchanged}")
+          PYEOF
+
+      - name: Send Teams notification with dry-run summary
+        env:
+          TEAMS_WEBHOOK_URL: ${{ secrets.TEAMS_WEBHOOK_URL }}
+        run: |
+          ADDED=$(jq -r '.added' /tmp/diff_summary.json)
+          REMOVED=$(jq -r '.removed' /tmp/diff_summary.json)
+          CHANGED=$(jq -r '.changed' /tmp/diff_summary.json)
+          UNCHANGED=$(jq -r '.unchanged' /tmp/diff_summary.json)
+          RESOURCES=$(jq -r '.resources' /tmp/diff_summary.json)
+          RUN_URL="https://github.com/${{ github.repository }}/actions/runs/${{ github.run_id }}"
+
+          if [ "$ADDED" -eq 0 ] && [ "$REMOVED" -eq 0 ] && [ "$CHANGED" -eq 0 ]; then
+            THEME="00CC00"
+            TITLE="✅ [DRY RUN] No Changes — Baseline Matches Live Monitor"
+          else
+            THEME="FF8800"
+            TITLE="🔍 [DRY RUN] Preview: $((ADDED + REMOVED + CHANGED)) Property Change(s) Would Be Applied"
+          fi
+
+          curl -s -X POST "$TEAMS_WEBHOOK_URL" \
+            -H "Content-Type: application/json" \
+            -d "{
+              \"@type\": \"MessageCard\",
+              \"@context\": \"https://schema.org/extensions\",
+              \"themeColor\": \"${THEME}\",
+              \"summary\": \"UTCM Dry Run Preview\",
+              \"sections\": [{
+                \"activityTitle\": \"${TITLE}\",
+                \"activitySubtitle\": \"No changes applied to UTCM-PROD-EndpointSecurity monitor\",
+                \"facts\": [
+                  { \"name\": \"Resources Compared\", \"value\": \"${RESOURCES}\" },
+                  { \"name\": \"Properties Added\", \"value\": \"${ADDED}\" },
+                  { \"name\": \"Properties Removed\", \"value\": \"${REMOVED}\" },
+                  { \"name\": \"Properties Changed\", \"value\": \"${CHANGED}\" },
+                  { \"name\": \"Properties Unchanged\", \"value\": \"${UNCHANGED}\" },
+                  { \"name\": \"Full Report\", \"value\": \"[View workflow summary](${RUN_URL})\" }
+                ]
+              }]
+            }"

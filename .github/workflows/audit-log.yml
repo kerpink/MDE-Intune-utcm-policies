@@ -1,0 +1,113 @@
+name: Audit Log
+
+on:
+  workflow_dispatch:
+    inputs:
+      triggered_by:
+        description: 'Workflow that triggered this audit entry'
+        required: false
+        type: string
+        default: 'apply-baseline'
+
+permissions:
+  contents: write
+  pull-requests: read
+
+jobs:
+  append-audit-entry:
+    name: Append Change Control Log Entry
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          token: ${{ secrets.GITHUB_TOKEN }}
+          fetch-depth: 0
+
+      - name: Collect PR metadata
+        id: pr_meta
+        uses: actions/github-script@v7
+        with:
+          script: |
+            // Find the PR that triggered the push to this branch
+            const branch = context.ref.replace('refs/heads/', '');
+            const commits = await github.rest.repos.listCommits({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              sha: context.sha,
+              per_page: 1
+            });
+
+            const sha = commits.data[0]?.sha;
+            const prs = await github.rest.repos.listPullRequestsAssociatedWithCommit({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              commit_sha: sha
+            });
+
+            const pr = prs.data[0];
+            if (!pr) {
+              core.setOutput('pr_number', 'N/A');
+              core.setOutput('pr_title', 'Direct push (no PR)');
+              core.setOutput('pr_author', context.actor);
+              core.setOutput('approvers', 'N/A');
+              return;
+            }
+
+            const reviews = await github.rest.pulls.listReviews({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              pull_number: pr.number
+            });
+
+            const approvers = reviews.data
+              .filter(r => r.state === 'APPROVED')
+              .map(r => r.user.login)
+              .join(', ') || 'None';
+
+            core.setOutput('pr_number', String(pr.number));
+            core.setOutput('pr_title', pr.title);
+            core.setOutput('pr_author', pr.user.login);
+            core.setOutput('approvers', approvers);
+
+      - name: Collect changed files
+        id: files
+        run: |
+          CHANGED=$(git diff-tree --no-commit-id -r --name-only HEAD | grep "^baselines/" | tr '\n' ', ' | sed 's/,$//')
+          echo "changed_files=$CHANGED" >> $GITHUB_OUTPUT
+
+      - name: Append entry to change-log.md
+        run: |
+          TIMESTAMP=$(date -u +"%Y-%m-%dT%H:%M:%SZ")
+          ENV="prod"
+          PR_NUM="${{ steps.pr_meta.outputs.pr_number }}"
+          PR_TITLE="${{ steps.pr_meta.outputs.pr_title }}"
+          AUTHOR="${{ steps.pr_meta.outputs.pr_author }}"
+          APPROVERS="${{ steps.pr_meta.outputs.approvers }}"
+          FILES="${{ steps.files.outputs.changed_files }}"
+          RUN_URL="https://github.com/${{ github.repository }}/actions/runs/${{ github.run_id }}"
+
+          LOG_FILE="docs/audit/change-log.md"
+
+          # Create header if file is empty or new
+          if [ ! -s "$LOG_FILE" ]; then
+            cat > "$LOG_FILE" << 'EOF'
+# Change Control Log
+
+Auto-appended by `audit-log.yml` on every policy baseline merge.
+
+| Timestamp (UTC) | Environment | PR | Title | Author | Approvers | Files Changed | Run |
+|---|---|---|---|---|---|---|---|
+EOF
+          fi
+
+          echo "| ${TIMESTAMP} | \`${ENV}\` | #${PR_NUM} | ${PR_TITLE} | @${AUTHOR} | ${APPROVERS} | ${FILES} | [Run](${RUN_URL}) |" >> "$LOG_FILE"
+
+      - name: Commit updated change log
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+          git add docs/audit/change-log.md
+          git diff --staged --quiet || git commit -m "audit: append change log entry [skip ci]"
+          git push

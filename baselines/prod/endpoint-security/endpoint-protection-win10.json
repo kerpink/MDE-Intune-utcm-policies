@@ -1,0 +1,35 @@
+{
+  "displayName": "Endpoint Protection Policy — Windows 10",
+  "resourceType": "deviceConfigurationEndpointProtectionPolicyWindows10",
+  "description": "Baseline for Windows 10 Endpoint Protection configuration. Enforces Windows Defender Credential Guard, Device Guard, Exploit Protection, and Network Protection settings.",
+  "policyCategory": "Endpoint Protection",
+  "properties": {
+    "bitLockerAllowStandardUserEncryption": true,
+    "bitLockerDisableWarningForOtherDiskEncryption": true,
+    "bitLockerEnableStorageCardEncryptionOnMobile": true,
+    "bitLockerEncryptDevice": true,
+    "defenderSecurityCenterBlockExploitProtectionOverride": true,
+    "deviceGuardEnableSecureBootWithDMA": 2,
+    "deviceGuardEnableVirtualizationBasedSecurity": 1,
+    "deviceGuardLaunchSystemGuard": 1,
+    "deviceGuardLocalSystemAuthorityCredentialGuardSettings": 1,
+    "deviceGuardSecureBootWithDMA": 1,
+    "firewallBlockStatefulFTP": true,
+    "firewallCertificateRevocationListCheckMethod": 0,
+    "firewallIPSecExemptionsAllowDHCP": false,
+    "firewallIPSecExemptionsAllowICMP": false,
+    "firewallIPSecExemptionsAllowNeighborDiscovery": false,
+    "firewallIPSecExemptionsAllowRouterDiscovery": false,
+    "firewallMergeKeyingModuleSettings": false,
+    "firewallPacketQueueingMethod": 0,
+    "firewallPreSharedKeyEncodingMethod": 1,
+    "smartScreenBlockOverrideForFiles": true,
+    "smartScreenEnableInShell": true
+  },
+  "metadata": {
+    "owner": "[REPLACE-ORG]/endpoint-security-team",
+    "lastReviewedDate": "2026-03-24",
+    "reviewFrequencyDays": 90,
+    "relatedDocuments": []
+  }
+}

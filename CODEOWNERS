@@ -1,0 +1,20 @@
+# CODEOWNERS — enforced via branch protection rules
+# Docs: https://docs.github.com/en/repositories/managing-your-repositorys-settings-and-features/customizing-your-repository/about-code-owners
+
+# Default: all changes require endpoint-security-team review
+*                                           @[REPLACE-ORG]/endpoint-security-team
+
+# Baselines — Security Architect approval required
+baselines/                                  @[REPLACE-ORG]/security-architect @[REPLACE-ORG]/endpoint-security-team
+
+# Monitor registry — Security Architect approval required
+monitors/                                   @[REPLACE-ORG]/security-architect @[REPLACE-ORG]/endpoint-security-team
+
+# Workflows — Security Architect must approve pipeline changes
+.github/workflows/                          @[REPLACE-ORG]/security-architect @[REPLACE-ORG]/endpoint-security-team
+
+# Schema — Security Architect must approve schema changes (affects all PR validation)
+schemas/                                    @[REPLACE-ORG]/security-architect @[REPLACE-ORG]/endpoint-security-team
+
+# Architecture documentation
+docs/architecture/                          @[REPLACE-ORG]/security-architect

@@ -1,0 +1,221 @@
+name: Drift Detection
+
+on:
+  schedule:
+    # Runs 15 minutes after each UTCM monitor cycle: 6 AM, 12 PM, 6 PM, 12 AM UTC
+    - cron: '15 6,12,18,0 * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  issues: write
+
+jobs:
+  detect:
+    name: Poll Active Drifts and Raise Issues
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          token: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Get access token
+        id: token
+        env:
+          AZURE_TENANT_ID: ${{ secrets.AZURE_TENANT_ID }}
+          AZURE_CLIENT_ID: ${{ secrets.AZURE_CLIENT_ID }}
+          AZURE_CLIENT_SECRET: ${{ secrets.AZURE_CLIENT_SECRET }}
+        run: |
+          TOKEN=$(curl -s -X POST \
+            "https://login.microsoftonline.com/${AZURE_TENANT_ID}/oauth2/v2.0/token" \
+            -d "grant_type=client_credentials" \
+            -d "client_id=${AZURE_CLIENT_ID}" \
+            -d "client_secret=${AZURE_CLIENT_SECRET}" \
+            -d "scope=https://graph.microsoft.com/.default" \
+            | jq -r '.access_token')
+          echo "token=$TOKEN" >> $GITHUB_OUTPUT
+
+      - name: Fetch all active drifts
+        id: drifts
+        run: |
+          TOKEN="${{ steps.token.outputs.token }}"
+
+          DRIFTS=$(curl -s -H "Authorization: Bearer $TOKEN" \
+            "https://graph.microsoft.com/beta/admin/configurationManagement/configurationDrifts?\$filter=status eq 'active'")
+
+          echo "$DRIFTS" > /tmp/active_drifts.json
+          COUNT=$(echo "$DRIFTS" | jq '.value | length')
+          echo "count=$COUNT" >> $GITHUB_OUTPUT
+          echo "Found $COUNT active drift(s)"
+
+      - name: Open GitHub Issues for new drifts
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const fs = require('fs');
+            const driftsRaw = fs.readFileSync('/tmp/active_drifts.json', 'utf8');
+            const drifts = JSON.parse(driftsRaw).value || [];
+
+            // Load production monitor registry
+            const prodRegistry = JSON.parse(fs.readFileSync('monitors/prod/monitor-registry.json', 'utf8'));
+            const monitorEnvMap = { [prodRegistry.monitorId]: 'prod' };
+
+            const existingIssues = await github.rest.issues.listForRepo({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              labels: 'drift-incident',
+              state: 'open',
+              per_page: 100
+            });
+
+            const existingDriftIds = new Set(
+              existingIssues.data
+                .map(i => (i.body || '').match(/<!-- drift-id: ([^\s]+) -->/)?.[1])
+                .filter(Boolean)
+            );
+
+            for (const drift of drifts) {
+              if (existingDriftIds.has(drift.id)) {
+                console.log(`Issue already exists for drift ${drift.id} — skipping`);
+                continue;
+              }
+
+              const env = 'prod';
+              const isProd = true;
+
+              const propsTable = (drift.driftedProperties || [])
+                .map(p => `| \`${p.propertyName}\` | \`${JSON.stringify(p.desiredValue)}\` | \`${JSON.stringify(p.currentValue)}\` |`)
+                .join('\n');
+
+              const body = [
+                `<!-- drift-id: ${drift.id} -->`,
+                `## Configuration Drift Detected`,
+                ``,
+                `| Field | Value |`,
+                `|---|---|`,
+                `| **Drift ID** | \`${drift.id}\` |`,
+                `| **Monitor ID** | \`${drift.monitorId}\` |`,
+                `| **Environment** | \`${env}\` |`,
+                `| **Resource Type** | \`${drift.resourceType}\` |`,
+                `| **Resource Instance** | \`${drift.baselineResourceDisplayName || 'N/A'}\` |`,
+                `| **First Detected** | ${drift.firstReportedDateTime} |`,
+                ``,
+                `### Drifted Properties`,
+                `| Property | Desired Value | Current Value |`,
+                `|---|---|---|`,
+                propsTable || '| *(no property detail available)* | | |',
+                ``,
+                `### Next Steps`,
+                `1. Review the drift in [Intune Admin Center](https://intune.microsoft.com)`,
+                `2. If the change was **authorized**: update the baseline JSON, open a PR, and reference this issue`,
+                `3. If the change was **unauthorized**: manually revert the policy in Intune Admin Center`,
+                `4. This issue will auto-close when UTCM reports drift \`status: fixed\``,
+                ``,
+                `See [docs/runbooks/drift-triage.md](docs/runbooks/drift-triage.md) for full procedure.`,
+              ].join('\n');
+
+              const labels = [
+                'drift-incident',
+                'env:prod',
+                `policy-type:${drift.resourceType}`,
+                'priority:high',
+              ];
+
+              await github.rest.issues.create({
+                owner: context.repo.owner,
+                repo: context.repo.repo,
+                title: `[DRIFT][${env.toUpperCase()}] ${drift.resourceType} — ${drift.baselineResourceDisplayName || drift.id}`,
+                body,
+                labels,
+              });
+
+              console.log(`Created issue for drift ${drift.id} in ${env}`);
+            }
+
+      - name: Auto-close resolved drift issues
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const fs = require('fs');
+            const driftsRaw = fs.readFileSync('/tmp/active_drifts.json', 'utf8');
+            const activeDriftIds = new Set((JSON.parse(driftsRaw).value || []).map(d => d.id));
+
+            const openIssues = await github.rest.issues.listForRepo({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              labels: 'drift-incident',
+              state: 'open',
+              per_page: 100
+            });
+
+            for (const issue of openIssues.data) {
+              const driftId = (issue.body || '').match(/<!-- drift-id: ([^\s]+) -->/)?.[1];
+              if (driftId && !activeDriftIds.has(driftId)) {
+                await github.rest.issues.createComment({
+                  owner: context.repo.owner,
+                  repo: context.repo.repo,
+                  issue_number: issue.number,
+                  body: `✅ **Drift resolved.** UTCM reports this drift is no longer active (\`status: fixed\`). Auto-closing.`
+                });
+                await github.rest.issues.update({
+                  owner: context.repo.owner,
+                  repo: context.repo.repo,
+                  issue_number: issue.number,
+                  state: 'closed'
+                });
+                console.log(`Auto-closed issue #${issue.number} — drift resolved`);
+              }
+            }
+
+      - name: Export fixed drifts monthly (runs on first day of month)
+        if: ${{ github.event_name == 'schedule' }}
+        run: |
+          DAY=$(date -u +"%d")
+          if [ "$DAY" != "01" ]; then
+            echo "Not first day of month — skipping fixed drift export"
+            exit 0
+          fi
+
+          TOKEN="${{ steps.token.outputs.token }}"
+          MONTH=$(date -u +"%Y-%m")
+
+          FIXED_DRIFTS=$(curl -s -H "Authorization: Bearer $TOKEN" \
+            "https://graph.microsoft.com/beta/admin/configurationManagement/configurationDrifts?\$filter=status eq 'fixed'")
+
+          LOG_FILE="docs/audit/drift-log-${MONTH}.json"
+          echo "$FIXED_DRIFTS" > "$LOG_FILE"
+
+          git config user.name "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+          git add "$LOG_FILE"
+          git diff --staged --quiet || git commit -m "audit: export fixed drifts for ${MONTH} [skip ci]"
+          git push
+
+      - name: Send Teams notification for active drifts
+        if: ${{ steps.drifts.outputs.count > 0 }}
+        env:
+          TEAMS_WEBHOOK_URL: ${{ secrets.TEAMS_WEBHOOK_URL }}
+        run: |
+          COUNT="${{ steps.drifts.outputs.count }}"
+          RUN_URL="https://github.com/${{ github.repository }}/actions/runs/${{ github.run_id }}"
+          ISSUES_URL="https://github.com/${{ github.repository }}/issues?q=label%3Adrift-incident+is%3Aopen"
+
+          curl -s -X POST "$TEAMS_WEBHOOK_URL" \
+            -H "Content-Type: application/json" \
+            -d "{
+              \"@type\": \"MessageCard\",
+              \"@context\": \"https://schema.org/extensions\",
+              \"themeColor\": \"FF0000\",
+              \"summary\": \"UTCM Drift Detected\",
+              \"sections\": [{
+                \"activityTitle\": \"🚨 UTCM Drift Detected\",
+                \"activitySubtitle\": \"${COUNT} active drift(s) found in Intune Endpoint Security policies\",
+                \"facts\": [
+                  { \"name\": \"Active Drifts\", \"value\": \"${COUNT}\" },
+                  { \"name\": \"Run\", \"value\": \"[View workflow run](${RUN_URL})\" },
+                  { \"name\": \"Issues\", \"value\": \"[View open drift issues](${ISSUES_URL})\" }
+                ]
+              }]
+            }"

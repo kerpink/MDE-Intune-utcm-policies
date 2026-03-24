@@ -1,0 +1,17 @@
+{
+  "displayName": "Defender for Endpoint Onboarding Policy — Windows 10",
+  "resourceType": "deviceConfigurationDefenderForEndpointOnboardingPolicyWindows10",
+  "description": "Baseline for Microsoft Defender for Endpoint device onboarding policy on Windows 10. Ensures devices are enrolled into the MDE tenant and sample sharing is configured.",
+  "policyCategory": "Defender for Endpoint",
+  "properties": {
+    "advancedThreatProtectionAutoPopulateOnboardingBlob": true,
+    "allowSampleSharing": 1,
+    "enableExpeditedTelemetryReporting": true
+  },
+  "metadata": {
+    "owner": "[REPLACE-ORG]/endpoint-security-team",
+    "lastReviewedDate": "2026-03-24",
+    "reviewFrequencyDays": 180,
+    "relatedDocuments": []
+  }
+}

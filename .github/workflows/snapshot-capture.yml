@@ -1,0 +1,146 @@
+name: Snapshot Capture
+
+on:
+  schedule:
+    # First day of each month at 2 AM UTC
+    - cron: '0 2 1 * *'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  snapshot:
+    name: Capture UTCM Configuration Snapshot
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          token: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Get access token
+        id: token
+        env:
+          AZURE_TENANT_ID: ${{ secrets.AZURE_TENANT_ID }}
+          AZURE_CLIENT_ID: ${{ secrets.AZURE_CLIENT_ID }}
+          AZURE_CLIENT_SECRET: ${{ secrets.AZURE_CLIENT_SECRET }}
+        run: |
+          TOKEN=$(curl -s -X POST \
+            "https://login.microsoftonline.com/${AZURE_TENANT_ID}/oauth2/v2.0/token" \
+            -d "grant_type=client_credentials" \
+            -d "client_id=${AZURE_CLIENT_ID}" \
+            -d "client_secret=${AZURE_CLIENT_SECRET}" \
+            -d "scope=https://graph.microsoft.com/.default" \
+            | jq -r '.access_token')
+          echo "token=$TOKEN" >> $GITHUB_OUTPUT
+
+      - name: Read monitor ID from registry
+        id: registry
+        run: |
+          MONITOR_ID=$(jq -r '.monitorId' monitors/prod/monitor-registry.json)
+          BASELINE_ID=$(jq -r '.baselineId' monitors/prod/monitor-registry.json)
+          echo "monitor_id=$MONITOR_ID" >> $GITHUB_OUTPUT
+          echo "baseline_id=$BASELINE_ID" >> $GITHUB_OUTPUT
+
+      - name: Check and enforce 12-job snapshot limit
+        id: cleanup
+        run: |
+          TOKEN="${{ steps.token.outputs.token }}"
+
+          JOBS=$(curl -s -H "Authorization: Bearer $TOKEN" \
+            "https://graph.microsoft.com/beta/admin/configurationManagement/configurationSnapshotJobs?\$orderby=createdDateTime asc")
+
+          COUNT=$(echo "$JOBS" | jq '.value | length')
+          echo "Existing snapshot jobs: $COUNT"
+
+          if [ "$COUNT" -ge 12 ]; then
+            OLDEST_ID=$(echo "$JOBS" | jq -r '.value[0].id')
+            echo "Deleting oldest snapshot job: $OLDEST_ID"
+            curl -s -X DELETE \
+              -H "Authorization: Bearer $TOKEN" \
+              "https://graph.microsoft.com/beta/admin/configurationManagement/configurationSnapshotJobs/${OLDEST_ID}"
+          fi
+
+      - name: Create snapshot job
+        id: create_snapshot
+        run: |
+          TOKEN="${{ steps.token.outputs.token }}"
+          BASELINE_ID="${{ steps.registry.outputs.baseline_id }}"
+          ENV="${{ steps.env.outputs.env }}"
+          DATE=$(date -u +"%Y-%m-%d")
+
+          RESPONSE=$(curl -s -X POST \
+            -H "Authorization: Bearer $TOKEN" \
+            -H "Content-Type: application/json" \
+            -d "{
+              \"displayName\": \"UTCM-PROD-EndpointSecurity-Snapshot-${DATE}\",
+              \"description\": \"Monthly configuration snapshot — ${DATE}\"
+            }" \
+            "https://graph.microsoft.com/beta/admin/configurationManagement/configurationSnapshots/${BASELINE_ID}/createSnapshot")
+
+          JOB_ID=$(echo "$RESPONSE" | jq -r '.id')
+          echo "job_id=$JOB_ID" >> $GITHUB_OUTPUT
+          echo "Snapshot job created: $JOB_ID"
+
+      - name: Poll until snapshot job completes
+        id: poll
+        run: |
+          TOKEN="${{ steps.token.outputs.token }}"
+          JOB_ID="${{ steps.create_snapshot.outputs.job_id }}"
+          MAX_ATTEMPTS=20
+          ATTEMPT=0
+
+          while [ $ATTEMPT -lt $MAX_ATTEMPTS ]; do
+            ATTEMPT=$((ATTEMPT + 1))
+            STATUS_RESPONSE=$(curl -s -H "Authorization: Bearer $TOKEN" \
+              "https://graph.microsoft.com/beta/admin/configurationManagement/configurationSnapshotJobs/${JOB_ID}")
+
+            STATUS=$(echo "$STATUS_RESPONSE" | jq -r '.status')
+            echo "Attempt $ATTEMPT: job status = $STATUS"
+
+            if [ "$STATUS" == "succeeded" ] || [ "$STATUS" == "partiallySuccessful" ]; then
+              LOCATION=$(echo "$STATUS_RESPONSE" | jq -r '.resourceLocation')
+              echo "status=$STATUS" >> $GITHUB_OUTPUT
+              echo "resource_location=$LOCATION" >> $GITHUB_OUTPUT
+              break
+            elif [ "$STATUS" == "failed" ]; then
+              echo "Snapshot job failed"
+              echo "$STATUS_RESPONSE" | jq '.errorDetails'
+              exit 1
+            fi
+
+            sleep 30
+          done
+
+          if [ $ATTEMPT -ge $MAX_ATTEMPTS ]; then
+            echo "Snapshot job did not complete within timeout"
+            exit 1
+          fi
+
+      - name: Download snapshot content
+        id: download
+        run: |
+          TOKEN="${{ steps.token.outputs.token }}"
+          LOCATION="${{ steps.poll.outputs.resource_location }}"
+          DATE=$(date -u +"%Y-%m-%d")
+
+          mkdir -p "snapshots/${DATE}"
+
+          curl -s -H "Authorization: Bearer $TOKEN" \
+            "$LOCATION" \
+            -o "snapshots/${DATE}/snapshot-prod.json"
+
+          echo "Snapshot downloaded to snapshots/${DATE}/snapshot-prod.json"
+          echo "output_path=snapshots/${DATE}/snapshot-prod.json" >> $GITHUB_OUTPUT
+
+      - name: Commit snapshot to repository
+        run: |
+          DATE=$(date -u +"%Y-%m-%d")
+
+          git config user.name "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+          git add "snapshots/${DATE}/"
+          git diff --staged --quiet || git commit -m "snapshot: prod configuration snapshot ${DATE} [skip ci]"
+          git push

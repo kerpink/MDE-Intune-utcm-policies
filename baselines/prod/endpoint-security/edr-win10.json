@@ -1,0 +1,16 @@
+{
+  "displayName": "Endpoint Detection and Response Policy — Windows 10",
+  "resourceType": "endpointDetectionAndResponsePolicyWindows10",
+  "description": "Baseline for Microsoft Defender for Endpoint EDR policy on Windows 10. Controls telemetry reporting frequency and sample sharing for detection and response capabilities.",
+  "policyCategory": "Endpoint Detection and Response",
+  "properties": {
+    "sampleSharing": 1,
+    "telemetryReportingFrequency": 1
+  },
+  "metadata": {
+    "owner": "[REPLACE-ORG]/endpoint-security-team",
+    "lastReviewedDate": "2026-03-24",
+    "reviewFrequencyDays": 180,
+    "relatedDocuments": []
+  }
+}
